@@ -101,6 +101,29 @@ Driver changes that are still correct and worth landing regardless (they fix rea
 These make the code physically faithful (vacuum + screening) even though the Vbi accuracy is
 capped by the conditioning above.
 
+## Transport validation: transmission T(E) vs QATK (step 1 of the transport ladder)
+
+Because the equilibrium `n(z)`/Vbi is the *worst* first milestone (ill-conditioned), the right
+first transport validation is **transmission at fixed potential, decoupled from Poisson**.
+`tests/diagnostics/probe_pn_transmission.py` computes the Caroli
+`T(E) = (1/N_k) Σ_k Tr[Γ_L Gᴿ Γ_R Gᴬ]` from QATK's own converged `H_device_kstack` and QATK's
+exported **real-axis** `Sigma_{L,R}_kstack` (dataset `TB_pn_junction_2e19_Vbias_p0p0000V`), and
+compares to QATK's `transmission_T_total`. Result:
+
+- **Transport gap exact** — `T_berk ~ 1e-14` where `T_qatk ~ 4e-16` (−0.6 to 0.7 eV).
+- **Flux matches to ~3%** — band integral `2·berk = 9.15` vs `qatk = 8.90` (ratio 0.97); the
+  factor **2 is spin** (`transmission_T_total` is spin-summed; the TB H is single-spin).
+- **Per-k T at η→0 are integer channel counts** (ballistic leads) — the Caroli formula +
+  Green's-function assembly + Σ embedding are correct.
+
+The band-resolved point-wise match tops out at **corr ~0.81**: QATK's smooth fractional `T(E)`
+is *not* the ballistic result broadened by a constant η (a finite η smooths the steps but
+*reduces* the integrated flux), so reproducing it exactly needs QATK's internal broadening /
+energy-grid / k convention. **Net: the NEGF transport core is validated** (gap + flux, which is
+what sets the current `I = (2e/h)∫T[f_L−f_R]dE`); matching QATK's band fine-structure is a
+convention detail, not a formula bug. This is the machinery to carry forward to the biased
+(nonequilibrium) transport calculation.
+
 **Closed-loop status (this session).** The from-scratch driver
 (`silicon_pn_equilibrium.py --data-dir data/TB_pn_junction_2e19 --vbi-source lead_bulk_scf
 --electrode-scf brentq --mode gaussian`) does **not** yet reproduce QATK: with the current code
