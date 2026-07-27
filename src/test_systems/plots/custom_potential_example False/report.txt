@@ -1,3 +1,0 @@
-System: custom_potential_example
-Parameters: {}
-Plots generated: transmission, Id-Vs, potential_profile, Vs_list

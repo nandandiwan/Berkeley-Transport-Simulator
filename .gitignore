@@ -4,7 +4,11 @@ testing/
 MosfetSim_v4.ipynb
 RGF_testing/
 sympy_testing/
-src/archive/
+__pycache__/
+*.pyc
+# 1.7 GB of legacy scratch output (plots, caches, .npy dumps) from the pre-cleanup
+# tree.  The archived legacy *source* under archive/ IS tracked; only this is not.
+archive/_untracked_scratch/
 src/NEGF/test
 src/FEM/
 src/NEGF/

@@ -1,3 +1,0 @@
-System: zigzag
-Parameters: {}
-Plots generated: dos, transmission, Id-Vs, Vs_list, Vg_list
