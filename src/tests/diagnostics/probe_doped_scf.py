@@ -35,7 +35,17 @@ for p in (_SRC, _SRC / "negf", _SRC / "poisson", _SRC / "tests" / "diagnostics")
     if str(p) not in sys.path:
         sys.path.insert(0, str(p))
 
-DATA = _SRC / "data" / "TB_pn_junction_2e19_Vbias_p0p0000V"
+# QATK-FRAME SCF (copies QATK's construction exactly):
+#   - H_bare = H_DM = the CONVERGED doped device H (Hartree + doping onsite baked
+#     in, onsite = base - phi_qatk), the same object D1 validated.
+#   - doped lead Sigma (n-bulk right / p-bulk left) -- matches the device frame.
+#   - phi_ref = QATK per-atom phi profile -> H_eff = H_bare - (phi - phi_qatk) =
+#     base - phi, so at the fixed point H_eff = H_DM and delta_phi = 0 at the
+#     terminals (no edge-lead runaway; leads stay in-frame).
+#   - Dirichlet contacts at the ELECTRODE potentials 0 / Vbi (QATK's BC).
+# The loop self-consistently develops the DEVIATION from QATK's field; it does
+# NOT rebuild Vbi from a flat H (that mismatch caused the terminal runaway).
+DATA = _SRC / "data" / "TB_pn_junction_2e19_Vbias_p0p0000V"   # H_DM + doped Sigma + QATK targets
 GEOM = _SRC / "data" / "TB_pn_junction_2e19"
 
 
@@ -46,12 +56,32 @@ def main():
 
     from bare_h_equilibrium_scf import (BareHEquilibriumSCF,
                                         BareHEquilibriumSCFConfig)
+
+    def _diag(state):
+        # Watch neutrality + electron swing per iter to tell slow-Picard
+        # (values drift toward 416/flat) from a limit cycle (values plateau).
+        n = np.asarray(state["density"]["n_atom"], dtype=float)
+        print(f"    [diag] n_total={n.sum():.4f} (want 416)  "
+              f"n-4 range=[{(n.min()-4)*1e3:+.2f},{(n.max()-4)*1e3:+.2f}] me",
+              flush=True)
+
     cfg = BareHEquilibriumSCFConfig(
         data_dir=DATA, reference_dir=DATA, sigma_dir=DATA, geometry_dir=GEOM,
         concentration_cm3=2.0e19, poisson_mode=poisson_mode,
-        poisson_contact_mode="dirichlet",
-        max_iter=max_iter, mix=0.2, density_mix=0.35, max_phi_step=0.5,
-        n_workers=_KWORKERS, verbose=True)
+        poisson_contact_mode="dirichlet",   # QATK uses Dirichlet at the electrodes
+        phi_ref_mode="profile",             # phi_ref = QATK per-atom Hartree; delta_phi -> deviation
+        vbi_V=None,                         # Dirichlet BC 0 / Vbi (auto from phi_qatk ends)
+        # Simplified single-scheme mixing: fixed potential mix + Anderson +
+        # Debye screening Jacobian (|NdNa|) + charge-neutralized source.
+        # density_mix=1.0 disables the (now redundant) density Picard blend;
+        # max_phi_step is a constant safety cap. Converges on the true |F| (V).
+        max_iter=max_iter, mix=0.4, density_mix=1.0, max_phi_step=1.0, tol=1.0e-4,
+        # QATK equivalent-bulk BC: rigid ±NdNa outside the junction window (the
+        # arc misses it and the SCF was amplifying it into the ~1.1 me contact
+        # error). Disable with GRAFT=0 to reproduce the arc-only baseline.
+        equivalent_bulk_graft=(os.environ.get("GRAFT", "1") != "0"),
+        junction_window_ang=float(os.environ.get("JW", "8.0")),
+        n_workers=_KWORKERS, verbose=True, iter_callback=_diag)
     print(f"=== doped self-consistent NEGF-Poisson (conc=2e19, "
           f"poisson_mode={poisson_mode}, max_iter={max_iter}) ===")
     res = BareHEquilibriumSCF(cfg).run()

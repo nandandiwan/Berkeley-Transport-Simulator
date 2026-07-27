@@ -234,7 +234,6 @@ def pairwise_partial_inverse(
             block_sizes=tuple(block_sizes),
             full_inverse=None if full_inv is None else np.asarray(full_inv),
         )
-    print('using python')
     partition = _make_partition(num_blocks, processes)
     segments: List[_Segment] = []
     if processes is not None and processes > 1:

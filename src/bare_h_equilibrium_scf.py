@@ -23,7 +23,7 @@ import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import numpy as np
 
 from atomistic_device import atomistic_device_from_tb_data
@@ -87,6 +87,26 @@ class BareHEquilibriumSCFConfig:
     """
     n_workers: int = 1
     verbose: bool = True
+    iter_callback: Callable[[dict], None] | None = None
+    """Optional per-iteration diagnostic hook forwarded to ``run_negf_poisson_scf``."""
+
+    equivalent_bulk_graft: bool = False
+    """QATK equivalent-bulk boundary condition on the SCF density.
+
+    The finite-device arc contour misses the rigid ionized-dopant carriers
+    ``±NdNa`` that QATK injects at the electrode extensions (E_F is mid-gap, so
+    the open Green's function relaxes toward neutral there). Left in the loop,
+    those non-neutral contact atoms feed a spurious charge into Poisson that the
+    SCF amplifies (contact atom → ~1.1 me vs QATK 0.4). When enabled, each
+    iteration overwrites the density OUTSIDE the junction window with
+    ``4 + NdNa`` (QATK's tiled bulk-electrode DM diagonal) and keeps the arc's
+    self-consistent depletion INSIDE the window — mirroring QATK's
+    ``calculateDensityMatrix`` construction, not a clamp. See
+    :func:`doping.device_nz_with_dopant_background` (validated 0.05 me static)."""
+    junction_window_ang: float = 8.0
+    """Half-width (Å) of the junction blend window for ``equivalent_bulk_graft``;
+    atoms within this of the metallurgical junction keep the arc value. Insensitive
+    over 4–10 Å (see [[pn-nz-offset-is-equivalent-bulk-carriers]])."""
 
 
 @dataclass
@@ -142,7 +162,14 @@ class BareHEquilibriumSCF:
             kw_path = self.reference_dir / "kweights_xy.npy"
         self.kweights = np.load(kw_path).astype(float)
         self.n_k, self.n_orb, _ = self.H_bare_k.shape
-        self.opa = 10
+        # orbitals/atom + neutral electron count from metadata (Si sp3d5s*: 10
+        # orbitals, 4 electrons; GNR pi-model: 1 orbital, 1 electron). Load
+        # metadata early so both are available before the doping/neutral block.
+        _meta_early = _load_json(self.data_dir / "metadata.json") \
+            if (self.data_dir / "metadata.json").is_file() else {}
+        self.opa = int(_meta_early.get("orbs_per_atom", 10))
+        self.n_neutral_base = float(_meta_early.get("neutral_electrons_per_atom",
+                                                    4.0))
         self.n_atoms = self.n_orb // self.opa
 
         geom_dir = Path(
@@ -204,13 +231,28 @@ class BareHEquilibriumSCF:
         if phi_ref_mode == "auto":
             phi_ref_mode = "centered" if self.qsigE is not None else "zero"
         self.phi_ref_mode_resolved = phi_ref_mode
-        if phi_ref_mode == "centered":
-            phi_ref_val = 0.5 * float(self.Vbi)
-        elif phi_ref_mode == "left_bulk" and phi_ext is not None:
-            phi_ref_val = float(phi_ext[:ext_w].mean())
+        if phi_ref_mode == "profile" and phi_ext is not None:
+            # Full per-atom QATK Hartree profile as the reference (QATK-frame SCF).
+            # H_bare (=H_DM) already carries onsite = base - phi_qatk, so
+            #   H_eff = H_bare - (phi - phi_qatk) = base - phi
+            # (no double-count). At the fixed point phi=phi_qatk -> H_eff=H_DM
+            # and delta_phi = phi - phi_qatk = 0 at every atom incl. the
+            # terminals, so the doped lead Sigma stays in-frame and the
+            # edge-lead runaway cannot occur. The loop develops only the
+            # DEVIATION from QATK's self-consistent field, not Vbi from flat.
+            if phi_ext.shape[0] != self.n_atoms:
+                raise ValueError(
+                    "phi_ref_mode='profile' needs phi_qatk_atom_V of length "
+                    f"n_atoms={self.n_atoms}, got {phi_ext.shape[0]}")
+            self.phi_ref_atom_V = phi_ext.astype(float).copy()
         else:
-            phi_ref_val = 0.0
-        self.phi_ref_atom_V = np.full(self.n_atoms, phi_ref_val)
+            if phi_ref_mode == "centered":
+                phi_ref_val = 0.5 * float(self.Vbi)
+            elif phi_ref_mode == "left_bulk" and phi_ext is not None:
+                phi_ref_val = float(phi_ext[:ext_w].mean())
+            else:
+                phi_ref_val = 0.0
+            self.phi_ref_atom_V = np.full(self.n_atoms, phi_ref_val)
         self.phi_ref_orb_V = np.repeat(self.phi_ref_atom_V, self.opa)
 
         mu_contour = self.Ef
@@ -231,12 +273,20 @@ class BareHEquilibriumSCF:
         if meta_vol is None:
             raise ValueError("metadata missing atom_volume_angstrom3")
         self.atom_volume_m3 = float(meta_vol) * 1.0e-30
-        self.NdNa_atom = doping_profile_to_atoms(
-            profile,
-            np.asarray(self.device.coords_mesh) + self.device.origin,
-            self.atom_volume_m3,
-        )
-        self.n_neutral_atom = 4.0 + self.NdNa_atom.astype(float)
+        # Per-atom ionized-dopant background NdNa. Prefer the explicit per-atom
+        # compensation from the p/n tags (GNR: doping specified directly as
+        # e/atom); fall back to the volumetric concentration profile (Si).
+        from si_data import ndna_atom_from_pn_tags
+        ndna_tags = ndna_atom_from_pn_tags(self.data)
+        if ndna_tags is not None and np.any(ndna_tags != 0.0):
+            self.NdNa_atom = ndna_tags.astype(float)
+        else:
+            self.NdNa_atom = doping_profile_to_atoms(
+                profile,
+                np.asarray(self.device.coords_mesh) + self.device.origin,
+                self.atom_volume_m3,
+            )
+        self.n_neutral_atom = self.n_neutral_base + self.NdNa_atom.astype(float)
         self._doping_profile = profile
 
         if cfg.poisson_mode == "auto":
@@ -254,6 +304,20 @@ class BareHEquilibriumSCF:
         from si_data import device_central_region_partitions
         self.device_parts = device_central_region_partitions(
             self.data, method="electrode_length")
+
+        # Per-atom transport-axis coord (H/Mulliken atom order) + junction, for
+        # the optional equivalent-bulk graft. central_coords_angstrom.npy is in
+        # the same atom order as ``n_atom`` from _negf_density.
+        cc_path = self.data_dir / "central_coords_angstrom.npy"
+        if cc_path.is_file():
+            self.z_atom_axis = np.load(cc_path)[:, self.contact_axis].astype(float)
+        else:
+            self.z_atom_axis = (
+                np.asarray(self.device.coords_mesh)[:, self.contact_axis]
+                + self.device.origin[self.contact_axis]).astype(float)
+        self.z_junction = float(
+            (self.data.metadata or {}).get(
+                "junction_z_angstrom", np.median(self.z_atom_axis)))
 
     def _build_poisson(self) -> None:
         if self.poisson_mode == "flat":
@@ -279,21 +343,47 @@ class BareHEquilibriumSCF:
         from poisson_si import PoissonFE3D, alpha_from_density_scale
         from poisson_source import ndna_cells_from_profile
 
+        # FEM box: for a planar / vacuum-embedded system (e.g. a nanoribbon) the
+        # atom bounding box is degenerate in the transverse (vacuum) directions,
+        # so use the explicit cell box from metadata (``fem_box_lengths_angstrom``,
+        # the QATK cell) with atoms at their ABSOLUTE coordinates inside it. For a
+        # 3D bulk device (Si) fall back to the atom bounding box + shifted coords.
+        meta = self.data.metadata or {}
+        box_lengths = meta.get("fem_box_lengths_angstrom")
+        if box_lengths is not None:
+            fem_extent = np.asarray(box_lengths, dtype=float)
+            cc_path = self.data_dir / "central_coords_angstrom.npy"
+            fem_coords = np.load(cc_path).astype(float)
+            self._fem_origin = np.zeros(3, dtype=float)
+        else:
+            fem_extent = np.asarray(self.device.extent, dtype=float)
+            fem_coords = np.asarray(self.device.coords_mesh, dtype=float)
+            self._fem_origin = np.asarray(self.device.origin, dtype=float)
+
         fem_mesh = build_device_box_spaces(
-            self.device.extent, self.cfg.mesh_resolution)
+            fem_extent, self.cfg.mesh_resolution)
+        # When the FEM box IS the full physical cell (incl. vacuum, box-override),
+        # the Gaussian smear already conserves total charge over the mesh, so the
+        # volumetric correction must be unity (physical_atom_volume_m3=None). The
+        # Si sub-cell-slab mesh needs the mesh/physical volume ratio instead.
+        phys_vol = None if box_lengths is not None else self.atom_volume_m3
         self.translator = AtomFEMTranslator(
-            self.device.coords_mesh,
+            fem_coords,
             fem_mesh.domain,
             self.device.n_orbitals,
             orbs_per_atom=self.opa,
-            physical_atom_volume_m3=self.atom_volume_m3,
+            physical_atom_volume_m3=phys_vol,
             verbose=self.cfg.verbose,
         )
-        self.NdNa_cells = ndna_cells_from_profile(
-            self._doping_profile,
-            self.translator,
-            np.asarray(self.device.origin),
-        )
+        if box_lengths is not None:
+            # per-atom NdNa Gaussian-smeared (ndna_mode='atoms'); no sharp profile
+            self.NdNa_cells = None
+        else:
+            self.NdNa_cells = ndna_cells_from_profile(
+                self._doping_profile,
+                self.translator,
+                np.asarray(self.device.origin),
+            )
         self.qatk_ctx = None
         self.bond_charge_cells = None
         mode = str(self.cfg.poisson_contact_mode).lower()
@@ -332,8 +422,9 @@ class BareHEquilibriumSCF:
         )
         alpha = alpha_from_density_scale(
             length_unit_m=1.0e-10, density_scale_m3=1.0e24)
+        eps_r = float((self.data.metadata or {}).get("eps_r", 11.7))
         self.poisson.make_problem(
-            alpha, 11.7, bc_L, bc_R, prefix="bare_h_scf_",
+            alpha, eps_r, bc_L, bc_R, prefix="bare_h_scf_",
             extra_dirichlet_bcs=extra_bcs,
             robin_left=robin_L, robin_right=robin_R,
             contact_axis=self.contact_axis)
@@ -389,10 +480,11 @@ class BareHEquilibriumSCF:
 
     def _poisson_bootstrap_ndna_only(self) -> None:
         n_input = np.zeros_like(self.n_neutral_atom)
+        ndna_mode = "cells" if self.NdNa_cells is not None else "atoms"
         self.poisson.set_inputs_from_atoms(
             n_input, np.zeros_like(n_input), np.zeros_like(n_input),
             self.NdNa_atom,
-            ndna_mode="cells",
+            ndna_mode=ndna_mode,
             rho_fixed_cells=self.NdNa_cells,
         )
         self.poisson.phi.x.array[:] = 0.0
@@ -404,7 +496,7 @@ class BareHEquilibriumSCF:
 
     def _poisson_set_bulk_mask(self) -> None:
         atom_z = self.translator.coords[:, self.contact_axis] + \
-            self.device.origin[self.contact_axis]
+            self._fem_origin[self.contact_axis]
         z_junction = float(np.median(atom_z))
         self.bulk_mask = bulk_rho_mask_atoms(
             atom_z, z_junction, junction_half_width=8.0, contact_exclude_atoms=8)
@@ -443,7 +535,16 @@ class BareHEquilibriumSCF:
                 )
                 n_orb_acc += float(self.kweights[ik]) * n_orb_k
             n_orb = n_orb_acc
-        return 2.0 * n_orb.reshape(self.n_atoms, self.opa).sum(axis=1)
+        n_atom = 2.0 * n_orb.reshape(self.n_atoms, self.opa).sum(axis=1)
+        if self.cfg.equivalent_bulk_graft:
+            # QATK equivalent-bulk BC: rigid 4+NdNa outside the junction window,
+            # self-consistent arc depletion inside. Removes the arc's spurious
+            # near-neutral contact charge before it reaches Poisson.
+            from doping import device_nz_with_dopant_background
+            n_atom = device_nz_with_dopant_background(
+                n_atom, self.NdNa_atom, self.z_atom_axis, self.z_junction,
+                n_neutral=4.0, junction_window_ang=self.cfg.junction_window_ang)
+        return n_atom
 
     def _run_negf_poisson_inner(self) -> tuple[np.ndarray, np.ndarray, dict]:
         cfg = self.cfg
@@ -468,7 +569,24 @@ class BareHEquilibriumSCF:
                 rho = self.NdNa_atom - (n_atom - self.n_neutral_atom)
                 return float(np.max(np.abs(rho[self.bulk_mask])))
 
+            # Excess electron density (signed). Project out the net monopole:
+            # the Poisson source rho = NdNa - n_input must integrate to zero
+            # (sum NdNa = 0), else a spurious net charge in the finite box
+            # distorts the profile and Vbi (see [[device-vbi-poisson-epsr]]).
+            # NEGF returns n_total ~= 416 only approximately, so subtract the
+            # per-atom mean; the per-atom shape (what drives the depletion
+            # dipole) is untouched.
             n_input = n_atom - self.n_neutral_atom
+            n_input = n_input - float(np.mean(n_input))
+
+            # Debye / Thomas-Fermi screening Jacobian J = dn/d(phi/V0).  For the
+            # doped bulk the majority-carrier density equals |NdNa|, so feeding
+            # J = |NdNa| adds the linear screening term alpha*J*phi to the
+            # Poisson operator (equivalent to -div(eps grad phi) + phi/L_Debye^2).
+            # It is a pure convergence accelerator: the alpha*J*phi terms cancel
+            # at the fixed point (phi == phi_old), so the solution is unchanged --
+            # only the Gummel path is damped, killing the density<->phi limit cycle.
+            J_atom = np.abs(self.NdNa_atom).astype(float)
             if self.poisson_formulation.startswith("qatk"):
                 from poisson_qatk import set_qatk_source_scf
                 set_qatk_source_scf(
@@ -476,12 +594,13 @@ class BareHEquilibriumSCF:
                     bond_charge_cells=self.bond_charge_cells,
                 )
             else:
+                ndna_mode = "cells" if self.NdNa_cells is not None else "atoms"
                 self.poisson.set_inputs_from_atoms(
                     n_input,
                     np.zeros_like(n_atom),
-                    np.zeros_like(n_atom),
+                    J_atom,
                     self.NdNa_atom,
-                    ndna_mode="cells",
+                    ndna_mode=ndna_mode,
                     rho_fixed_cells=self.NdNa_cells,
                 )
             rho = self.NdNa_atom - n_input
@@ -492,21 +611,36 @@ class BareHEquilibriumSCF:
         def solve_poisson_step(mix_poisson, max_step):
             if self.poisson_mode == "flat":
                 return 0.0
-            phi_old = self.poisson.get_phi_atom() * V0
             self.poisson.anderson_step(float(mix_poisson), max_step=max_step)
-            phi_new = self.poisson.get_phi_atom() * V0
-            self.phi_atom_V = phi_new
-            return float(np.max(np.abs(phi_new - phi_old)))
+            self.phi_atom_V = self.poisson.get_phi_atom() * V0
+            # Converge on the undamped fixed-point residual |phi_newton - phi_in|
+            # (in V), NOT the damped step ~mix*|F| -- the latter shrinks with
+            # ``mix`` and can report false convergence. ``last_F_norm`` is in
+            # V0 units, so scale to volts.
+            f_norm = getattr(self.poisson, "last_F_norm", None)
+            if f_norm is None:
+                return 0.0
+            return float(f_norm) * V0
 
+        # Clean, single-scheme Gummel loop: fixed potential ``mix`` + Anderson
+        # acceleration (in the Poisson solver) + the Debye screening Jacobian
+        # (set in ``set_poisson_inputs``).  The screening term is what tames the
+        # stiff depletion response, so the historical adaptive-mix / adaptive
+        # trust-radius / density-mix stabilisers are all OFF here -- they added
+        # three interacting feedback loops on one noisy |rho| scalar and made the
+        # iteration hard to reason about.  ``max_phi_step`` stays as a *constant*
+        # safety cap (reject/grow churn disabled) so a stray step can't blow up.
         scf_cfg = SCFConfig(
             mix=cfg.mix,
             max_iter=cfg.max_iter,
             tol=cfg.tol,
             charge_tol=cfg.charge_tol,
             verbose=cfg.verbose,
-            adaptive_mix=True,
+            adaptive_mix=False,
             density_mix=cfg.density_mix,
             max_phi_step=cfg.max_phi_step,
+            reject_grow_factor=0.0,
+            trust_growth=1.0,
         )
 
         history = run_negf_poisson_scf(
@@ -515,6 +649,7 @@ class BareHEquilibriumSCF:
             compute_density,
             set_poisson_inputs,
             solve_poisson_step,
+            iter_callback=cfg.iter_callback,
         )
 
         phi_orb_final = get_phi_orb()

@@ -1,4 +1,5 @@
+"""Green's function solvers (RGF, block inverse, Ozaki helpers)."""
 
-from .functions import GFFunctions
+from __future__ import annotations
 
-__all__ = ["GFFunctions"]
+__all__: list[str] = []

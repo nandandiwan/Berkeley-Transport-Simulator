@@ -443,7 +443,6 @@ def _recursive_inverse(
         if return_trace:
             return G_R_diag, G_lesser_diag, G_lesser_offdiag_right, Gamma_L, Gamma_R, trace_gs, G_lesser_blocks
         return G_R_diag, G_lesser_diag, G_lesser_offdiag_right, Gamma_L, Gamma_R
-    print('ur fucked')
     if sp.issparse(H):
         H = H.toarray()
     n = H.shape[0]
