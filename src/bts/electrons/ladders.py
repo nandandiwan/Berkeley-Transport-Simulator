@@ -11,7 +11,7 @@ NATIVE_FLUX_ATOL = 1e-12
 def _relative_flux_error(error, source, atol):
     if np.ndim(atol) or np.asarray(atol).dtype.kind not in "iuf" or not np.isfinite(atol) or atol < 0:
         raise ValueError("expected a nonnegative finite flux tolerance")
-    return float(np.max(np.maximum(error - atol, 0.) / np.maximum(abs(source), 1e-30)))
+    return np.maximum(error - atol, 0.) / np.maximum(abs(source), 1e-30)
 
 
 def ladder_spread(flux, *, atol=NATIVE_FLUX_ATOL):
@@ -26,7 +26,7 @@ def ladder_spread(flux, *, atol=NATIVE_FLUX_ATOL):
             or not np.isfinite(x).all()):
         raise ValueError("expected finite real bond currents for each offset")
     x = x.astype(float, copy=False)
-    return _relative_flux_error(np.ptp(x, axis=0), x[0], atol)
+    return float(np.max(_relative_flux_error(np.ptp(x, axis=0), x[0], atol)))
 
 
 @dataclass(frozen=True)
@@ -117,10 +117,12 @@ def _oscillating(sc, change, history):
 
 
 def settle_ladders(sc, *, tolerance=1e-5, spread_limit=.001, iterations=80, callback=None,
-                   damping_fallback=False):
+                   damping_fallback=False, selective_continuity=False):
     """Settle the local Born terms and recheck the fixed point on the complete grid.
 
     During iteration only refresh energies whose self-energies are changing.
+    With selective continuity, once the Born residual passes, revisit all
+    phonon replicas of each offset that still fails current conservation.
     Always confirm the residual with every Green function recomputed together.
     Optional half mixing starts if four alternating unit steps fail to halve
     the residual. It consumes the remaining budget with dense Born updates.
@@ -132,6 +134,7 @@ def settle_ladders(sc, *, tolerance=1e-5, spread_limit=.001, iterations=80, call
     sc.converged = False
     history = deque(maxlen=5)
     damped = False
+    repairing = False
     for i in range(iterations):
         sc.solve(active=active)
         # Only complete sweeps can converge and need rollback. The first unit
@@ -140,8 +143,9 @@ def settle_ladders(sc, *, tolerance=1e-5, spread_limit=.001, iterations=80, call
         mixing = .5 if damped else (.75 if i<2 else 1.)
         change = sc.update(mixing, sparse=active is not None and i>=3 and not damped)
         spread = None
-        if active is None:
+        if active is None or repairing:
             flux = np.vstack((sc.iL, sc.J, -sc.iR)).reshape(sc.n+1, -1, width).sum(1)
+        if active is None:
             spread = ladder_spread(flux)
             if change < tolerance and spread < spread_limit:
                 sc.sig_r, sc.sig_l = previous
@@ -152,6 +156,15 @@ def settle_ladders(sc, *, tolerance=1e-5, spread_limit=.001, iterations=80, call
         if sc.converged:
             return sc
         del previous
+        if (selective_continuity and (active is None or repairing)
+                and change < tolerance and i+2 < iterations):
+            error = _relative_flux_error(np.ptp(flux, axis=0), flux[0], NATIVE_FLUX_ATOL)
+            failed = error >= spread_limit
+            if failed.any() and not failed.all():
+                active = np.tile(failed, len(sc.E)//width)
+                repairing = True
+                continue
+        repairing = False
         if damping_fallback and mixing == 1. and _oscillating(sc, change, history):
             damped = True
             active = None
@@ -175,7 +188,7 @@ class LadderIntegral:
         delta = np.asarray(delta)
         if delta.shape != self.flux.shape or not np.isfinite(delta).all():
             raise ValueError("expected one finite current change per bond")
-        return _relative_flux_error(np.max(abs(delta)), self.flux[0], flux_atol)
+        return float(np.max(_relative_flux_error(np.max(abs(delta)), self.flux[0], flux_atol)))
 
     def check(self, site_response, *, field_tol=1e-4, current_tol=.01, spread_tol=.001,
               flux_atol=0.):
