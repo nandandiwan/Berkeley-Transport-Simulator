@@ -1,23 +1,44 @@
-testing/
-*.html
-*.json
-MosfetSim_v4.ipynb
-RGF_testing/
-sympy_testing/
-__pycache__/
-*.pyc
-# 1.7 GB of legacy scratch output (plots, caches, .npy dumps) from the pre-cleanup
-# tree.  The archived legacy *source* under archive/ IS tracked; only this is not.
-archive/_untracked_scratch/
-src/NEGF/test
-src/FEM/
-src/NEGF/
-src/NEGF_nanowire/
-src/DFT_data/
-src/DFT_test/
-src/hamiltonian/
-src/hexagonal_warping/
-src/device_sims/2D_device.ipynb
-src/device_sims/device.ipynb
-*.npz
+# Local device studies, reference data and generated results
+/validation/
+/tests/validation/
+/docs/validation/
+/data/
+/outputs/
+/archive/
+/info/
+/papers/
+/scripts/
+/graphify-out/
 *.npy
+*.npz
+*.hdf5
+*.h5
+*.log
+
+/tests/
+
+# Python builds, caches and environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+.coverage
+htmlcov/
+build/
+dist/
+.venv/
+venv/
+
+# Local workspace settings
+.env
+.env.*
+!.env.example
+/.claude/
+/.codex/
+/.cursor/
+/AGENTS.md
+/CLAUDE.md
+.DS_Store
