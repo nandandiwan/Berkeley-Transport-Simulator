@@ -70,22 +70,25 @@ class NonlinearPredictor:
         self._solve = _ScreeningSolve()
         self.iterations = 0
 
-    def step(self, residual, mobile, *, tolerance=1e-7, limit=8):
+    def step(self, residual, mobile, *, tolerance=1e-7, limit=16):
         """Predict ΔU from the raw site energy residual and signed mobile population.
 
         Use excess electrons after removing the neutral and explicitly polarized
         populations. Doping and fixed charges belong only in the outer Poisson map.
         """
+        self.iterations = 0
         residual, mobile = np.asarray(residual, float), np.asarray(mobile, float)
         p = self.p
         if (residual.shape != (p.shape[0],) or mobile.shape != residual.shape
-                or not np.isfinite(residual).all() or not 0 < tolerance < np.inf or limit < 1):
+                or not np.isfinite(residual).all() or not 0 < tolerance < np.inf
+                or not isinstance(limit, (int, np.integer)) or limit < 1):
             raise ValueError("invalid site residual, population or screening tolerance")
         carriers = LocalCarriers(mobile, self.kt)
         # For x = r - P w, solve (L + B P) w = B r + D (n(0) - n(x)).
         rhs = self.occupied @ residual
         w, shift = np.zeros(p.shape[1]), np.zeros_like(residual)
         for iteration in range(1, limit + 1):
+            self.iterations = iteration
             n, slope = carriers.evaluate(shift)
             defect = rhs - self.operator @ w + self.deposit @ (mobile - n)
             if iteration == 1:
@@ -94,7 +97,6 @@ class NonlinearPredictor:
             w += self._solve(jac, defect)
             candidate = residual - p @ w
             if np.max(abs(candidate - shift)) < tolerance:
-                self.iterations = iteration
                 return candidate
             shift = candidate
         raise RuntimeError("nonlinear screening did not converge")

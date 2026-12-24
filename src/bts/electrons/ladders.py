@@ -14,6 +14,15 @@ def _relative_flux_error(error, source, atol):
     return np.maximum(error - atol, 0.) / np.maximum(abs(source), 1e-30)
 
 
+def _ladder_errors(flux, atol):
+    x = np.asarray(flux)
+    if (x.ndim != 2 or x.shape[0] < 2 or not x.shape[1] or x.dtype.kind not in "iuf"
+            or not np.isfinite(x).all()):
+        raise ValueError("expected finite real bond currents for each offset")
+    x = x.astype(float, copy=False)
+    return _relative_flux_error(np.ptp(x, axis=0), x[0], atol)
+
+
 def ladder_spread(flux, *, atol=NATIVE_FLUX_ATOL):
     """Worst conservation error after summing replicas within each offset.
 
@@ -21,12 +30,7 @@ def ladder_spread(flux, *, atol=NATIVE_FLUX_ATOL):
     same direction. The default roundoff allowance is in dimensionless SCBA
     spectral flux per spin. Scale it explicitly for other current units.
     """
-    x = np.asarray(flux)
-    if (x.ndim != 2 or x.shape[0] < 2 or not x.shape[1] or x.dtype.kind not in "iuf"
-            or not np.isfinite(x).all()):
-        raise ValueError("expected finite real bond currents for each offset")
-    x = x.astype(float, copy=False)
-    return float(np.max(_relative_flux_error(np.ptp(x, axis=0), x[0], atol)))
+    return float(np.max(_ladder_errors(flux, atol)))
 
 
 @dataclass(frozen=True)
@@ -145,8 +149,9 @@ def settle_ladders(sc, *, tolerance=1e-5, spread_limit=.001, iterations=80, call
         spread = None
         if active is None or repairing:
             flux = np.vstack((sc.iL, sc.J, -sc.iR)).reshape(sc.n+1, -1, width).sum(1)
+            error = _ladder_errors(flux, NATIVE_FLUX_ATOL)
         if active is None:
-            spread = ladder_spread(flux)
+            spread = float(error.max())
             if change < tolerance and spread < spread_limit:
                 sc.sig_r, sc.sig_l = previous
                 sc._ladder_scales = None
@@ -158,7 +163,6 @@ def settle_ladders(sc, *, tolerance=1e-5, spread_limit=.001, iterations=80, call
         del previous
         if (selective_continuity and (active is None or repairing)
                 and change < tolerance and i+2 < iterations):
-            error = _relative_flux_error(np.ptp(flux, axis=0), flux[0], NATIVE_FLUX_ATOL)
             failed = error >= spread_limit
             if failed.any() and not failed.all():
                 active = np.tile(failed, len(sc.E)//width)
